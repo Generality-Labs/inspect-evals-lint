@@ -6,7 +6,11 @@ from pathlib import Path
 from inspect_evals_lint.config import PRESETS, LintConfig
 from inspect_evals_lint.diagnostics import Diagnostic
 from inspect_evals_lint.registry import get_rule
-from inspect_evals_lint.rules.scoring import grader_model_under_test, scorer_failure_scored
+from inspect_evals_lint.rules.scoring import (
+    grader_model_under_test,
+    sandbox_timeout_scored,
+    scorer_failure_scored,
+)
 from inspect_evals_lint.suppressions import apply_suppressions, load_suppressions
 from tests.conftest import context_for, write
 
@@ -14,7 +18,7 @@ HEADER = """
 from inspect_ai.model import get_model
 from inspect_ai.scorer import CORRECT, INCORRECT, Score, scorer
 from inspect_ai.tool import tool
-from inspect_ai.util import sandbox
+from inspect_ai.util import ExecResult, SandboxTimeoutError, sandbox
 """
 
 
@@ -1204,3 +1208,118 @@ def self_critique():
 """,
         )
         assert [r.status for r in results] == ["skip"]
+
+
+class TestSandboxTimeoutScored:
+    """A scorer that scores a sandbox exec() timeout must read its reason."""
+
+    def run(self, tmp_path: Path, code: str):
+        return run(tmp_path, {"scorer.py": code}, rule=sandbox_timeout_scored)
+
+    def test_timeout_scored_without_reason_warns(self, tmp_path):
+        results = self.run(
+            tmp_path,
+            """
+@scorer(metrics=[])
+def verified():
+    async def score(state, target):
+        try:
+            result = await sandbox().exec(["python", "-c", "code"], timeout=30)
+        except TimeoutError:
+            return Score(value=INCORRECT)
+        return Score(value=CORRECT if result.success else INCORRECT)
+    return score
+""",
+        )
+        (d,) = diagnostics(results)
+        assert d.status == "warn"
+        assert "sandbox exec() timeout" in d.message
+        assert "without reading reason" in d.message
+        assert "ex.reason" in (d.hint or "")
+
+    def test_sandbox_timeout_error_in_a_tuple_warns(self, tmp_path):
+        results = self.run(
+            tmp_path,
+            """
+@scorer(metrics=[])
+def verified():
+    async def score(state, target):
+        try:
+            result = await sandbox().exec(["python", "-c", "code"], timeout=30)
+        except (TimeoutError, SandboxTimeoutError):
+            return ExecResult(False, 1, "", "Timed out.")
+        return Score(value=CORRECT if result.success else INCORRECT)
+    return score
+""",
+        )
+        (d,) = diagnostics(results)
+        assert d.status == "warn"
+
+    def test_reason_aware_handler_passes(self, tmp_path):
+        results = self.run(
+            tmp_path,
+            """
+@scorer(metrics=[])
+def verified():
+    async def score(state, target):
+        try:
+            result = await sandbox().exec(["python", "-c", "code"], timeout=30)
+        except SandboxTimeoutError as ex:
+            if ex.reason in ("no_response", "unknown"):
+                raise
+            result = ExecResult(False, 1, "", "Timed out.")
+        return Score(value=CORRECT if result.success else INCORRECT)
+    return score
+""",
+        )
+        assert [r.status for r in results] == ["pass"]
+
+    def test_handler_that_always_raises_passes(self, tmp_path):
+        results = self.run(
+            tmp_path,
+            """
+@scorer(metrics=[])
+def verified():
+    async def score(state, target):
+        try:
+            result = await sandbox().exec(["python", "-c", "code"], timeout=30)
+        except TimeoutError:
+            raise
+        return Score(value=CORRECT if result.success else INCORRECT)
+    return score
+""",
+        )
+        assert [r.status for r in results] == ["pass"]
+
+    def test_helper_call_passes(self, tmp_path):
+        results = self.run(
+            tmp_path,
+            """
+from inspect_evals_utils import exec_with_time_budget
+
+@scorer(metrics=[])
+def verified():
+    async def score(state, target):
+        result = await exec_with_time_budget("python -c code", timeout=30)
+        return Score(value=CORRECT if not result.overran else INCORRECT)
+    return score
+""",
+        )
+        assert [r.status for r in results] == ["pass"]
+
+    def test_read_file_timeout_is_not_reported(self, tmp_path):
+        results = self.run(
+            tmp_path,
+            """
+@scorer(metrics=[])
+def verified():
+    async def score(state, target):
+        try:
+            content = await sandbox().read_file("out.txt")
+        except TimeoutError:
+            return Score(value=INCORRECT)
+        return Score(value=CORRECT if content else INCORRECT)
+    return score
+""",
+        )
+        assert [r.status for r in results] == ["pass"]

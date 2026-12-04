@@ -1397,3 +1397,193 @@ def grader_model_under_test(ctx: LintContext) -> Iterable[Finding]:
             f"None of {calls} get_model() call(s) in code a scorer runs grades with the model "
             "under evaluation",
         )
+
+
+# sandbox_timeout_scored
+
+
+_TIMEOUT_EXCEPTIONS = frozenset({"TimeoutError", "SandboxTimeoutError"})
+_TIMEOUT_HINT = (
+    'read ex.reason in the handler and re-raise on "no_response" and "unknown"; only '
+    'score a timeout whose reason is "command" or None, since None means the provider '
+    "does not classify timeouts; or run the command under an in-sandbox timeout through "
+    "exec_with_time_budget() from inspect-evals-utils and score its overrun flag"
+)
+
+
+def _is_timeout_handler(handler: ast.ExceptHandler) -> bool:
+    """``except TimeoutError`` or ``except SandboxTimeoutError``, alone or in a tuple."""
+    if handler.type is None:
+        return False
+    types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    return any(
+        (isinstance(t, ast.Name) and t.id in _TIMEOUT_EXCEPTIONS)
+        or (isinstance(t, ast.Attribute) and t.attr in _TIMEOUT_EXCEPTIONS)
+        for t in types
+    )
+
+
+def _reads_timeout_reason(handler: ast.ExceptHandler) -> bool:
+    """Whether the handler reads ``.reason`` anywhere, as the compliant shape does."""
+    return any(
+        isinstance(node, ast.Attribute) and node.attr == "reason"
+        for node in scope_nodes(handler.body)
+    )
+
+
+def _awaits_sandbox_exec(body: list[ast.stmt]) -> bool:
+    """Whether the body awaits a sandbox ``.exec(...)`` call whose errors can get out of it."""
+    return any(
+        isinstance(call.func, ast.Attribute) and call.func.attr == "exec"
+        for call in _awaited_calls(body)
+    )
+
+
+def _failed_exec_result(node: ast.expr) -> bool:
+    """``ExecResult(False, ...)``, the failed result a scorer returns for a timeout."""
+    if not (isinstance(node, ast.Call) and get_call_name(node) == "ExecResult"):
+        return False
+    value = (
+        node.args[0]
+        if node.args
+        else next((k.value for k in node.keywords if k.arg == "success"), None)
+    )
+    return isinstance(value, ast.Constant) and value.value is False
+
+
+def _returns_failed_exec_result(handler: ast.ExceptHandler) -> bool:
+    """Whether the handler returns a failed ``ExecResult``."""
+    return any(
+        isinstance(node, ast.Return) and node.value is not None and _failed_exec_result(node.value)
+        for node in scope_nodes(handler.body)
+    )
+
+
+def _calls_time_budget_helper(body: list[ast.stmt]) -> bool:
+    """Whether the function calls ``exec_with_time_budget()``, which never catches the timeout."""
+    return any(
+        (get_call_name(node) or "").rsplit(".", 1)[-1] == "exec_with_time_budget"
+        for node in scope_nodes(body)
+        if isinstance(node, ast.Call)
+    )
+
+
+@rule(
+    code="IEBP019",
+    name="sandbox_timeout_scored",
+    category="best_practices",
+    scopes=("eval", "helper"),
+    summary="A scorer that scores a sandbox exec() timeout tells an overrun from a stalled sandbox",
+    references=(
+        inspect_docs("scoring-policy", "Scoring Policy: Malfunctions", "malfunctions"),
+        inspect_docs(
+            "scoring-policy",
+            "Scoring Policy: Attribution: whose output failed?",
+            "attribution-whose-output-failed",
+        ),
+    ),
+)
+def sandbox_timeout_scored(ctx: LintContext) -> Iterable[Finding]:
+    """A scorer that scores a sandbox exec() timeout tells an overrun from a stalled sandbox.
+
+    ## What it does
+    Flags a handler in code a scorer runs whose type is ``TimeoutError`` or
+    ``SandboxTimeoutError``, alone or in a tuple, when all of these hold:
+
+    - its ``try`` body awaits a sandbox ``.exec(...)`` call;
+    - the handler does not read ``reason`` from the error;
+    - the handler does not always raise; and
+    - the handler turns the timeout into a result: a constant score, a failed
+      ``ExecResult(False, ...)``, ``Score.unscored(...)``, or a constant it
+      assigns to a name the function returns after the ``try``.
+
+    A handler that reads ``ex.reason`` and re-raises on ``"no_response"`` and
+    ``"unknown"`` before scoring ``"command"`` or ``None`` is compliant. So is
+    a handler that always raises, a function that runs the command through
+    ``exec_with_time_budget()`` from inspect-evals-utils, and a ``try`` that
+    awaits no sandbox ``exec()`` call.
+
+    This is a warning, not an error, so it does not block a migration: the
+    fix needs ``SandboxTimeoutError.reason`` from inspect_ai 0.3.294 or later
+    (UKGovernmentBEIS/inspect_ai#6308) or the ``exec_with_time_budget()``
+    helper, and sites migrate eval by eval (UKGovernmentBEIS/inspect_evals#2747).
+
+    **Known limits:** the timeout may be raised by a package helper the ``try``
+    awaits rather than by an ``exec()`` call made directly (IEBP012 follows
+    package calls; this rule does not); a handler that turns the timeout into
+    a result only through a derived value or an alias is not traced; and a
+    broad handler is left to ``scorer_failure_scored`` (IEBP012).
+
+    ## Why is this bad?
+    With ``exec(timeout=...)``, a program that runs too long and a sandbox
+    that stops answering raise the same ``SandboxTimeoutError``. Scoring the
+    timeout as a fail charges a stalled sandbox to the model, so the metric
+    moves with the outage rate. Letting the error propagate instead fails the
+    sample, which is visible and can be retried.
+
+    ## How to fix it
+    Read ``ex.reason`` and re-raise unless the program overran:
+    ```python
+    try:
+        result = await sandbox().exec(cmd, timeout=limit)
+    except SandboxTimeoutError as ex:
+        if ex.reason in ("no_response", "unknown"):
+            raise
+        result = ExecResult(False, 1, "", "Timed out.")
+    ```
+    ``"command"`` means the program overran, and ``None`` means the provider
+    does not classify timeouts, so scoring it keeps today's behaviour. Where
+    the time limit is not part of the task, let every timeout propagate.
+
+    For providers that do not classify, run the command through
+    ``exec_with_time_budget()`` from inspect-evals-utils, which reads the exit
+    code of an in-sandbox ``timeout`` and never catches the timeout.
+    """
+    parsed_files = parse_python_files(ctx)
+    yield from parse_failures(parsed_files)
+
+    code = ScorerCode.build(ctx, parsed_files.parsed)
+    found: list[Diagnostic] = []
+    for function in code.reached:
+        if _calls_time_budget_helper(function.node.body):
+            continue
+        for node in scope_nodes(function.node.body):
+            if not isinstance(node, (ast.Try, ast.TryStar)):
+                continue
+            if not _awaits_sandbox_exec(node.body):
+                continue
+            for handler in node.handlers:
+                if not _is_timeout_handler(handler):
+                    continue
+                if _always_raises(handler) or _reads_timeout_reason(handler):
+                    continue
+                result = _constant_result(handler, node, function, code)
+                if result is None:
+                    if _returns_failed_exec_result(handler):
+                        result = "returns ExecResult(False, ...)"
+                    else:
+                        continue
+                found.append(
+                    Diagnostic(
+                        f"a sandbox exec() timeout in {function.node.name}() {result} "
+                        "without reading reason, so a stalled sandbox is scored as a failure",
+                        file=function.file.path,
+                        line=handler.lineno,
+                        end_line=_header_end(handler),
+                        column=column_of(handler),
+                        severity="warning",
+                        hint=_TIMEOUT_HINT,
+                    )
+                )
+    yield from sorted(found, key=lambda d: (str(d.file), d.line or 0))
+
+    if found:
+        return
+    if not code.reached:
+        yield Outcome("skip", "No @scorer functions found")
+    else:
+        yield Outcome(
+            "pass",
+            f"No sandbox exec() timeout is scored without reading reason in "
+            f"{len(code.reached)} function(s) scorers run",
+        )
